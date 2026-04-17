@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,11 +19,11 @@ type Data struct {
 }
 type State struct {
 	CurrentWindow string
-	PrevWindow string
-	PrevTime time.Time
-	Data map[string]float64
+	PrevWindow string 
+	PrevTime time.Time // Stores the time when the last window switch occurred or time ticked
+	Data map[string]float64 // Stores the time spent on each window for the current day
 	mu sync.Mutex	
-	Date string
+	Date string // Stores the Start Date of the data, used for resetting at midnight
 }
 
 func main() {
@@ -33,6 +34,7 @@ func main() {
 		fmt.Println("XDG_RUNTIME_DIR or HYPRLAND_INSTANCE_SIGNATURE environment variable is not set.")
 		return
 	}
+
 	// Live Events
 	socketPath := fmt.Sprintf("%s/hypr/%s/.socket2.sock", xdg, hyprlandSocket)
 	connection, err := net.Dial("unix", socketPath)
@@ -45,21 +47,12 @@ func main() {
 	}
 
 	reader := bufio.NewReader(connection)
-	state := State{
-		CurrentWindow: currentWindow,
-		PrevWindow: currentWindow,
-		PrevTime: time.Now(),
-		mu: sync.Mutex{},
-		Date: time.Now().Format("01-02-2006"),
-	}
-
-	data, err := loadData()
-	if err != nil {
-		fmt.Printf("Failed to load data: %v\n", err)
+	
+	state := start(currentWindow)
+	if state == nil {
+		fmt.Printf("Failed to initialize state.\n")
 		return
 	}
-	state.Data = data
-	go startTicker(&state)
 
 	for {
 		response, err := reader.ReadString('\n')
@@ -71,7 +64,7 @@ func main() {
 			// clculating time diff
 			state.mu.Lock()
 			
-			dateCheck(&state)
+			dateCheck(state) // 
 
 
 			timeDiff := time.Since(state.PrevTime)
@@ -83,7 +76,7 @@ func main() {
 			fmt.Printf("Used %s for %v and switched to %s\n", state.PrevWindow, timeDiff, state.CurrentWindow)
 			
 
-			// updating data if the window has changed 
+			// updating data only if the window has changed to avoid counting time when the user is idle or using the same window for a long time , that will be taken care of by the ticker 
 			if state.CurrentWindow != state.PrevWindow {
 				state.Data[state.PrevWindow] += timeDiff.Seconds()
 				state.PrevTime = time.Now()
@@ -180,20 +173,25 @@ func startTicker(state *State) {
 		timeDiff := currentTime.Sub(state.PrevTime)
 		state.Data[state.CurrentWindow] += timeDiff.Seconds()
 		state.PrevTime = currentTime
-		safeSave(state.Data)
-		fmt.Println("Data saved")
+		snapshot := make(map[string]float64)
+		maps.Copy(snapshot,state.Data)
 		state.mu.Unlock()
+		fmt.Println("Data saved")
+		safeSave(snapshot,"")
 	}
 }
 
 
-func safeSave(data map[string]float64) error {
+func safeSave(data map[string]float64, saveDate string) error {
 	XDG_DATA_HOME := os.Getenv("XDG_DATA_HOME")
 	if XDG_DATA_HOME == "" {
 		return fmt.Errorf("XDG_DATA_HOME not set")
 	}
 
-	date := time.Now().Format("01-02-2006")
+	if saveDate == "" {
+		saveDate = time.Now().Format("01-02-2006")
+	}
+	date := saveDate
 	todayData := filepath.Join(XDG_DATA_HOME, "hyprland-wellbeing", date+".json")
 	tempFile, err := os.CreateTemp(filepath.Dir(todayData), "temp*.json")
 	if err != nil {
@@ -237,9 +235,29 @@ func safeSave(data map[string]float64) error {
 
 func dateCheck(state *State) {
 	if state.Date != time.Now().Format("01-02-2006") {
-		safeSave(state.Data)
+		safeSave(state.Data,state.Date) // save the data of the previous day before resetting
 		state.Data = make(map[string]float64)
 		state.Date = time.Now().Format("01-02-2006")
+		state.PrevTime = time.Now()
 		fmt.Println("New day, data reset")
 	}
+}
+
+func start(currentWindow string)(*State) {
+	state := &State{
+		CurrentWindow: currentWindow,
+		PrevWindow: currentWindow,
+		PrevTime: time.Now(),
+		mu: sync.Mutex{},
+		Date: time.Now().Format("01-02-2006"),
+	}
+
+	data, err := loadData()
+	if err != nil {
+		fmt.Printf("Failed to load data: %v\n", err)
+		return nil
+	}
+	state.Data = data
+	go startTicker(state)
+	return state
 }
